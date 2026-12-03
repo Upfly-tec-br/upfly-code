@@ -254,10 +254,6 @@ function findLastSession(folder, configDir = claudeConfigDir()) {
   return listSessions(folder, configDir, 1)[0] || null;
 }
 
-function claudeTabOpen() {
-  return vscode.window.tabGroups.all.some((g) => g.tabs.some((t) =>
-    t.input instanceof vscode.TabInputWebview && /claude/i.test(t.input.viewType)));
-}
 
 // Sem a pergunta "Permitir que uma extensão abra este URI?" toda vez.
 async function trustClaudeLinks() {
@@ -275,13 +271,6 @@ async function openSession(id) {
   return vscode.env.openExternal(uri);
 }
 
-function claudeTabs() {
-  const out = [];
-  vscode.window.tabGroups.all.forEach((g) => g.tabs.forEach((t) => {
-    if (t.input instanceof vscode.TabInputWebview && /claude/i.test(t.input.viewType)) out.push(t);
-  }));
-  return out;
-}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -341,29 +330,18 @@ async function openSideBySide() {
       // (Abas do Claude já abertas não são fechadas: podem estar trabalhando.)
       try { await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar'); } catch (_) {}
       await vscode.commands.executeCommand('vscode.setEditorLayout', SIDE_BY_SIDE_LAYOUTS[chosen.length]);
-      const newTabCmd = await findCommand([/^claude-vscode\..*editor.*open/i, /^claude-vscode\..*new.*tab/i, /^claude-vscode\..*tab/i]);
-      const focusGroup = ['First', 'Second', 'Third', 'Fourth'];
-
+      // claude-vscode.editor.open(conversa, texto, coluna, grupo, telaCheia, opções):
+      // abre a conversa numa aba nova na coluna pedida. ("pin-to-panel" = sempre
+      // em aba, sem mudar onde o Claude abre por padrão.) O link ?session= não
+      // serve aqui: ele reaproveita sempre a mesma aba.
       for (let i = 0; i < chosen.length; i++) {
-        const before = new Set(claudeTabs());
-        // Foca a parte certa da tela e abre a conversa nela.
-        await vscode.commands.executeCommand(`workbench.action.focus${focusGroup[i]}EditorGroup`);
-        if (chosen[i].id) await openSession(chosen[i].id);
-        else if (newTabCmd) await vscode.commands.executeCommand(newTabCmd);
-        else continue;
-        // Espera a aba aparecer e, se o Claude a abriu em outra parte, leva para a certa.
-        let tab;
-        for (let t = 0; t < 20 && !tab; t++) {
-          await sleep(250);
-          tab = claudeTabs().find((x) => !before.has(x));
+        try {
+          await vscode.commands.executeCommand('claude-vscode.editor.open',
+            chosen[i].id || undefined, undefined, i + 1, undefined, undefined, { programmatic: 'pin-to-panel' });
+        } catch (_) {
+          if (chosen[i].id) await openSession(chosen[i].id); // versão antiga do Claude
         }
-        const active = vscode.window.tabGroups.activeTabGroup.activeTab;
-        const activeIsClaude = active && active.input instanceof vscode.TabInputWebview && /claude/i.test(active.input.viewType);
-        if (tab && activeIsClaude && tab.group.viewColumn !== i + 1 && active.group.viewColumn === tab.group.viewColumn) {
-          try {
-            await vscode.commands.executeCommand('moveActiveEditor', { to: 'position', by: 'group', value: i + 1 });
-          } catch (_) {}
-        }
+        await sleep(300);
       }
       await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
     });
@@ -379,16 +357,12 @@ async function resumeLastConversation() {
   // Conversa recente: o Claude já a devolve sozinho na barra lateral.
   if (Date.now() - last.mtimeMs < CLAUDE_SELF_RESTORE_MS) return false;
 
-  const ok = await openSession(last.id);
-  if (!ok) return false;
-  // Se a conversa abriu numa aba, fecha a barra da direita para não ficar um
-  // segundo chat vazio ao lado.
-  for (let i = 0; i < 10; i++) {
-    await new Promise((r) => setTimeout(r, 500));
-    if (claudeTabOpen()) {
-      try { await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar'); } catch (_) {}
-      break;
-    }
+  // Abre onde o Claude costuma abrir (barra da direita, por padrão).
+  try {
+    await vscode.commands.executeCommand('claude-vscode.editor.open',
+      last.id, undefined, undefined, undefined, undefined, { programmatic: 'honor-preferred-location' });
+  } catch (_) {
+    if (!await openSession(last.id)) return false; // versão antiga do Claude
   }
   return true;
 }

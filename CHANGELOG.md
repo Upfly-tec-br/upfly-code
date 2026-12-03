@@ -1,5 +1,12 @@
 # Novidades do Upfly Code
 
+## 2.2.1
+
+- **Lado a lado:** cada conversa agora abre na sua própria parte da tela (antes
+  só a primeira abria e as outras partes ficavam vazias).
+- A última conversa reabre na barra da direita, onde o Claude fica, em vez de
+  numa aba.
+
 ## 2.2.0
 
 - **Conversas lado a lado:** clique em **Lado a lado** na barra de baixo, marque
