@@ -50,6 +50,12 @@
         "icon": "$(sparkle)"
       },
       {
+        "command": "upfly.sideBySide",
+        "title": "Conversas lado a lado",
+        "category": "Upfly",
+        "icon": "$(layout)"
+      },
+      {
         "command": "upfly.newTerminal",
         "title": "Abrir terminal",
         "category": "Upfly",

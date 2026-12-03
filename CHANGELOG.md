@@ -1,5 +1,11 @@
 # Novidades do Upfly Code
 
+## 2.2.0
+
+- **Conversas lado a lado:** clique em **Lado a lado** na barra de baixo, marque
+  até 4 conversas do Claude e cada uma abre numa parte da tela. Também está no
+  painel do Upfly e em `Ctrl+Shift+P` → "Conversas lado a lado".
+
 ## 2.1.0
 
 - **Continua de onde você parou:** ao abrir o Upfly Code, ele já abre o último

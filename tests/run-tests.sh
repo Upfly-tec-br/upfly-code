@@ -64,6 +64,7 @@ if(d['workbench.colorTheme']!=='Upfly Escuro') throw 'tema';
 if(d['explorer.compactFolders']!==false) throw 'pastas compactas ligadas';
 if(d['workbench.iconTheme']!=='material-icon-theme') throw 'ícones dos arquivos';
 const cp=p.contributes.configuration.properties;
+if(!p.contributes.commands.some(c=>c.command==='upfly.sideBySide')) throw 'lado a lado';
 if(cp['upfly.abrirUltimoProjeto'].default!==true||cp['upfly.retomarUltimaConversa'].default!==true) throw 'reabrir projeto/conversa';
 if(!p.capabilities.untrustedWorkspaces.supported) throw 'desliga em modo restrito';
 "
@@ -109,6 +110,12 @@ fs.utimesSync(path.join(proj, 'agent-abc.jsonl'), now, now);
 assert.strictEqual(_test.findLastSession('/home/ana/site', cfg).id, B);
 assert.strictEqual(_test.findLastSession('/HOME/ana/site', cfg).id, B);
 assert.strictEqual(_test.findLastSession('/home/ana/outro', cfg), null);
+fs.appendFileSync(path.join(proj, A + '.jsonl'), '{"type":"summary","summary":"Testes do projeto"}\n{"type":"user","message":{"content":"corta aqui'); // linha incompleta no fim
+fs.utimesSync(path.join(proj, A + '.jsonl'), now - 3600, now - 3600);
+const L = _test.listSessions('/home/ana/site', cfg);
+assert.deepStrictEqual(L.map((x) => x.id), [B, A]);
+assert.strictEqual(L[0].title, 'mais nova');
+assert.strictEqual(L[1].title, 'Testes do projeto');
 console.log('ok');
 EOF
 check "versões, idioma no argv.json e última conversa do Claude" node "$UNIT" "$REPO/editor/extension/extension.js"

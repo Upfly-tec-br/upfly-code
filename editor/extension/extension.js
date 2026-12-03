@@ -165,22 +165,61 @@ function projectSlug(folder) { return folder.replace(/[^a-zA-Z0-9]/g, '-'); }
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function hasUserMessage(file) {
+function readHeadTail(file, size, chunk = 256 * 1024) {
   let fd;
   try {
     fd = fs.openSync(file, 'r');
-    const buf = Buffer.alloc(256 * 1024);
-    const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    return /"type"\s*:\s*"user"/.test(buf.toString('utf8', 0, n));
-  } catch (_) { return false; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) {} }
+    const head = Buffer.alloc(Math.min(chunk, size));
+    const n = fs.readSync(fd, head, 0, head.length, 0);
+    let text = head.toString('utf8', 0, n);
+    if (size > chunk) {
+      const tail = Buffer.alloc(Math.min(chunk, size - chunk));
+      const m = fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+      text += '\n' + tail.toString('utf8', 0, m);
+    }
+    return text;
+  } catch (_) { return ''; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) {} }
 }
 
-// Devolve { id, mtimeMs } da conversa mais recente do projeto, ou null.
-function findLastSession(folder, configDir = claudeConfigDir()) {
+function messageText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map((c) => (c && c.type === 'text' ? c.text : '')).join(' ');
+  return '';
+}
+
+function shorten(t, max = 70) {
+  t = String(t || '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? t.slice(0, max - 1) + '…' : t;
+}
+
+// Lê o título da conversa (o mesmo que aparece no histórico do Claude) e se ela
+// tem alguma mensagem de verdade. Olha só o começo e o fim do arquivo.
+function sessionInfo(file, size) {
+  const text = readHeadTail(file, size);
+  let custom = '', summary = '', firstUser = '', hasUser = false;
+  for (const line of text.split('\n')) {
+    if (!line || line[0] !== '{') continue;
+    let j; try { j = JSON.parse(line); } catch (_) { continue; } // linha cortada no meio
+    if (j.type === 'user') {
+      hasUser = true;
+      if (!firstUser && !j.isMeta && j.message) {
+        const t = messageText(j.message.content).trim();
+        if (t && !t.startsWith('<')) firstUser = t;
+      }
+    }
+    if (typeof j.customTitle === 'string' && j.customTitle.trim()) custom = j.customTitle;
+    else if (typeof j.aiTitle === 'string' && j.aiTitle.trim()) summary = j.aiTitle;
+    else if (/title|summary/i.test(String(j.type)) && typeof (j.title || j.summary) === 'string') summary = j.title || j.summary;
+  }
+  return { hasUser, title: shorten(custom || summary || firstUser || 'Conversa sem título') };
+}
+
+// Conversas do Claude nesta pasta, da mais recente para a mais antiga.
+function listSessions(folder, configDir = claudeConfigDir(), limit = 30) {
   const base = path.join(configDir, 'projects');
   const slug = projectSlug(folder).toLowerCase();
   let names = [];
-  try { names = fs.readdirSync(base); } catch (_) { return null; }
+  try { names = fs.readdirSync(base); } catch (_) { return []; }
   // Sem diferenciar maiúsculas (no Windows o "C:" pode vir como "c:"). Caminhos
   // muito longos ganham um sufixo no nome da pasta.
   const dirs = names.filter((n) => {
@@ -196,20 +235,138 @@ function findLastSession(folder, configDir = claudeConfigDir()) {
       const file = path.join(base, d, e);
       try {
         const st = fs.statSync(file);
-        if (st.isFile() && st.size > 0) files.push({ file, id: e.slice(0, -6), mtimeMs: st.mtimeMs });
+        if (st.isFile() && st.size > 0) files.push({ file, id: e.slice(0, -6), mtimeMs: st.mtimeMs, size: st.size });
       } catch (_) { /* sumiu */ }
     }
   }
   files.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  for (const f of files.slice(0, 20)) {
-    if (hasUserMessage(f.file)) return { id: f.id, mtimeMs: f.mtimeMs };
+  const out = [];
+  for (const f of files) {
+    if (out.length >= limit) break;
+    const info = sessionInfo(f.file, f.size);
+    if (info.hasUser) out.push({ id: f.id, mtimeMs: f.mtimeMs, title: info.title });
   }
-  return null;
+  return out;
+}
+
+// Devolve { id, mtimeMs, title } da conversa mais recente do projeto, ou null.
+function findLastSession(folder, configDir = claudeConfigDir()) {
+  return listSessions(folder, configDir, 1)[0] || null;
 }
 
 function claudeTabOpen() {
   return vscode.window.tabGroups.all.some((g) => g.tabs.some((t) =>
     t.input instanceof vscode.TabInputWebview && /claude/i.test(t.input.viewType)));
+}
+
+// Sem a pergunta "Permitir que uma extensão abra este URI?" toda vez.
+async function trustClaudeLinks() {
+  const ext = vscode.workspace.getConfiguration('extensions');
+  const trusted = ext.get('confirmedUriHandlerExtensionIds') || [];
+  if (!trusted.some((id) => String(id).toLowerCase() === CLAUDE_EXT)) {
+    await ext.update('confirmedUriHandlerExtensionIds', [...trusted, CLAUDE_EXT], vscode.ConfigurationTarget.Global);
+  }
+}
+
+// Abre uma conversa numa aba, pelo link oficial da extensão do Claude.
+async function openSession(id) {
+  await trustClaudeLinks();
+  const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://${CLAUDE_EXT}/open?session=${encodeURIComponent(id)}`);
+  return vscode.env.openExternal(uri);
+}
+
+function claudeTabs() {
+  const out = [];
+  vscode.window.tabGroups.all.forEach((g) => g.tabs.forEach((t) => {
+    if (t.input instanceof vscode.TabInputWebview && /claude/i.test(t.input.viewType)) out.push(t);
+  }));
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// Conversas lado a lado: escolhe até 4 conversas e abre uma em cada parte da tela
+// ---------------------------------------------------------------------------
+const SIDE_BY_SIDE_LAYOUTS = {
+  1: { orientation: 0, groups: [{}] },
+  2: { orientation: 0, groups: [{}, {}] },
+  3: { orientation: 0, groups: [{}, {}, {}] },
+  // 2x2: duas linhas, cada uma com duas colunas
+  4: { orientation: 1, groups: [{ groups: [{}, {}] }, { groups: [{}, {}] }] },
+};
+
+function whenAgo(ms) {
+  const min = Math.round((Date.now() - ms) / 60000);
+  if (min < 1) return 'agora';
+  if (min < 60) return `há ${min} min`;
+  const h = Math.round(min / 60);
+  if (h < 24) return `há ${h} h`;
+  const d = Math.round(h / 24);
+  return d === 1 ? 'ontem' : `há ${d} dias`;
+}
+
+async function openSideBySide() {
+  if (!claudeInstalled()) { await ensureClaude({ interactive: true }); return; }
+  if (!hasFolder() || vscode.workspace.workspaceFolders[0].uri.scheme !== 'file') {
+    vscode.window.showInformationMessage('Abra a pasta do projeto primeiro: as conversas do Claude ficam guardadas por projeto.');
+    return;
+  }
+  const sessions = listSessions(vscode.workspace.workspaceFolders[0].uri.fsPath);
+  const novas = { label: '$(add) Conversa nova', description: 'abre um chat vazio', id: null };
+  const items = sessions.map((s, i) => ({ label: s.title, description: whenAgo(s.mtimeMs), id: s.id, picked: i < 4 }));
+  const qp = vscode.window.createQuickPick();
+  qp.title = 'Conversas lado a lado';
+  qp.placeholder = 'Marque até 4 conversas e aperte Enter';
+  qp.canSelectMany = true;
+  qp.matchOnDescription = true;
+  qp.items = [...items, novas];
+  qp.selectedItems = items.length ? qp.items.filter((i) => i.picked) : [novas];
+  const chosen = await new Promise((resolve) => {
+    let done = false;
+    qp.onDidChangeSelection((sel) => {
+      if (sel.length > 4) qp.selectedItems = sel.slice(0, 4);
+      qp.title = `Conversas lado a lado (${Math.min(sel.length, 4)} de 4)`;
+    });
+    qp.onDidAccept(() => { done = true; resolve(qp.selectedItems.slice(0, 4)); qp.hide(); });
+    qp.onDidHide(() => { if (!done) resolve(null); qp.dispose(); });
+    qp.show();
+  });
+  if (!chosen || !chosen.length) return;
+
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: 'Abrindo as conversas lado a lado...' },
+    async () => {
+      // Os chats vão para o meio da tela: esconde a barra da direita.
+      // (Abas do Claude já abertas não são fechadas: podem estar trabalhando.)
+      try { await vscode.commands.executeCommand('workbench.action.closeAuxiliaryBar'); } catch (_) {}
+      await vscode.commands.executeCommand('vscode.setEditorLayout', SIDE_BY_SIDE_LAYOUTS[chosen.length]);
+      const newTabCmd = await findCommand([/^claude-vscode\..*editor.*open/i, /^claude-vscode\..*new.*tab/i, /^claude-vscode\..*tab/i]);
+      const focusGroup = ['First', 'Second', 'Third', 'Fourth'];
+
+      for (let i = 0; i < chosen.length; i++) {
+        const before = new Set(claudeTabs());
+        // Foca a parte certa da tela e abre a conversa nela.
+        await vscode.commands.executeCommand(`workbench.action.focus${focusGroup[i]}EditorGroup`);
+        if (chosen[i].id) await openSession(chosen[i].id);
+        else if (newTabCmd) await vscode.commands.executeCommand(newTabCmd);
+        else continue;
+        // Espera a aba aparecer e, se o Claude a abriu em outra parte, leva para a certa.
+        let tab;
+        for (let t = 0; t < 20 && !tab; t++) {
+          await sleep(250);
+          tab = claudeTabs().find((x) => !before.has(x));
+        }
+        const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+        const activeIsClaude = active && active.input instanceof vscode.TabInputWebview && /claude/i.test(active.input.viewType);
+        if (tab && activeIsClaude && tab.group.viewColumn !== i + 1 && active.group.viewColumn === tab.group.viewColumn) {
+          try {
+            await vscode.commands.executeCommand('moveActiveEditor', { to: 'position', by: 'group', value: i + 1 });
+          } catch (_) {}
+        }
+      }
+      await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+    });
 }
 
 // Abre a última conversa do projeto. Devolve true se cuidou do chat.
@@ -222,15 +379,7 @@ async function resumeLastConversation() {
   // Conversa recente: o Claude já a devolve sozinho na barra lateral.
   if (Date.now() - last.mtimeMs < CLAUDE_SELF_RESTORE_MS) return false;
 
-  // Sem a pergunta "Permitir que uma extensão abra este URI?" toda vez.
-  const ext = vscode.workspace.getConfiguration('extensions');
-  const trusted = ext.get('confirmedUriHandlerExtensionIds') || [];
-  if (!trusted.some((id) => String(id).toLowerCase() === CLAUDE_EXT)) {
-    await ext.update('confirmedUriHandlerExtensionIds', [...trusted, CLAUDE_EXT], vscode.ConfigurationTarget.Global);
-  }
-
-  const uri = vscode.Uri.parse(`${vscode.env.uriScheme}://${CLAUDE_EXT}/open?session=${encodeURIComponent(last.id)}`);
-  const ok = await vscode.env.openExternal(uri);
+  const ok = await openSession(last.id);
   if (!ok) return false;
   // Se a conversa abriu numa aba, fecha a barra da direita para não ficar um
   // segundo chat vazio ao lado.
@@ -530,6 +679,7 @@ class ActionsProvider {
       item('Abrir uma pasta', 'upfly.openFolder', 'folder-opened', `${MOD}+O`),
       item('Procurar arquivo pelo nome', 'upfly.findFile', 'search', `${MOD}+P`),
       item('Conversar com o Claude', 'upfly.openClaude', 'sparkle', `${MOD}+Shift+A`),
+      item('Conversas lado a lado', 'upfly.sideBySide', 'layout'),
       item('Abrir terminal', 'upfly.newTerminal', 'terminal', 'Ctrl+\''),
       item('Ver atalhos', 'upfly.shortcuts', 'keyboard'),
     ];
@@ -666,6 +816,7 @@ async function activate(context) {
   reg('upfly.openFolder', () => vscode.commands.executeCommand('workbench.action.files.openFolder'));
   reg('upfly.findFile', () => vscode.commands.executeCommand('workbench.action.quickOpen'));
   reg('upfly.openClaude', openClaude);
+  reg('upfly.sideBySide', openSideBySide);
   reg('upfly.setupClaude', () => ensureClaude({ interactive: true }));
   reg('upfly.newTerminal', () => { const t = vscode.window.createTerminal({ name: 'Terminal' }); t.show(); });
   reg('upfly.shortcuts', showShortcuts);
@@ -679,6 +830,12 @@ async function activate(context) {
   claudeBtn.tooltip = `Conversar com o Claude (${MOD}+Shift+A)`;
   claudeBtn.command = 'upfly.openClaude';
   claudeBtn.show();
+  const sideBtn = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 999);
+  sideBtn.text = '$(layout) Lado a lado';
+  sideBtn.tooltip = 'Abrir várias conversas do Claude lado a lado';
+  sideBtn.command = 'upfly.sideBySide';
+  sideBtn.show();
+  context.subscriptions.push(sideBtn);
   const homeBtn = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1001);
   homeBtn.text = '$(home) Início';
   homeBtn.tooltip = 'Página inicial do Upfly Code';
@@ -715,4 +872,4 @@ async function activate(context) {
 
 function deactivate() {}
 
-module.exports = { activate, deactivate, _test: { isNewer, setLocaleInArgv, projectSlug, findLastSession } };
+module.exports = { activate, deactivate, _test: { isNewer, setLocaleInArgv, projectSlug, findLastSession, listSessions } };
