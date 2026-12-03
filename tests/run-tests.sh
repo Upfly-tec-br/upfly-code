@@ -116,6 +116,8 @@ const L = _test.listSessions('/home/ana/site', cfg);
 assert.deepStrictEqual(L.map((x) => x.id), [B, A]);
 assert.strictEqual(L[0].title, 'mais nova');
 assert.strictEqual(L[1].title, 'Testes do projeto');
+fs.appendFileSync(path.join(proj, B + '.jsonl'), '{"type":"ai-title","aiTitle":"Título automático"}\n{"type":"custom-title","customTitle":"CHAT - 1"}\n');
+assert.strictEqual(_test.listSessions('/home/ana/site', cfg)[0].title, 'CHAT - 1');
 console.log('ok');
 EOF
 check "versões, idioma no argv.json e última conversa do Claude" node "$UNIT" "$REPO/editor/extension/extension.js"

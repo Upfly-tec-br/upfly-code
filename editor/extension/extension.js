@@ -196,7 +196,7 @@ function shorten(t, max = 70) {
 // tem alguma mensagem de verdade. Olha só o começo e o fim do arquivo.
 function sessionInfo(file, size) {
   const text = readHeadTail(file, size);
-  let custom = '', summary = '', firstUser = '', hasUser = false;
+  let custom = '', ai = '', summary = '', firstUser = '', hasUser = false;
   for (const line of text.split('\n')) {
     if (!line || line[0] !== '{') continue;
     let j; try { j = JSON.parse(line); } catch (_) { continue; } // linha cortada no meio
@@ -207,11 +207,13 @@ function sessionInfo(file, size) {
         if (t && !t.startsWith('<')) firstUser = t;
       }
     }
-    if (typeof j.customTitle === 'string' && j.customTitle.trim()) custom = j.customTitle;
-    else if (typeof j.aiTitle === 'string' && j.aiTitle.trim()) summary = j.aiTitle;
-    else if (/title|summary/i.test(String(j.type)) && typeof (j.title || j.summary) === 'string') summary = j.title || j.summary;
+    // Mesma ordem do histórico do Claude: nome dado por você, título automático,
+    // resumo, primeira mensagem.
+    if (j.type === 'custom-title' && typeof j.customTitle === 'string' && j.customTitle.trim()) custom = j.customTitle;
+    else if (j.type === 'ai-title' && typeof j.aiTitle === 'string' && j.aiTitle.trim()) ai = j.aiTitle;
+    else if (j.type === 'summary' && typeof j.summary === 'string' && j.summary.trim()) summary = j.summary;
   }
-  return { hasUser, title: shorten(custom || summary || firstUser || 'Conversa sem título') };
+  return { hasUser, title: shorten(custom || ai || summary || firstUser || 'Conversa sem título') };
 }
 
 // Conversas do Claude nesta pasta, da mais recente para a mais antiga.
@@ -293,6 +295,107 @@ function whenAgo(ms) {
   if (h < 24) return `há ${h} h`;
   const d = Math.round(h / 24);
   return d === 1 ? 'ontem' : `há ${d} dias`;
+}
+
+// ---------------------------------------------------------------------------
+// Lista "Arraste para abrir": cada conversa pode ser arrastada para qualquer
+// parte da tela (ou para a borda, criando uma divisão nova).
+//
+// A lista de sessões do próprio Claude não diz qual conversa foi arrastada, por
+// isso o Upfly tem a sua. O item arrastado leva um endereço upfly-chat:/<id>/...
+// O editor abre esse endereço na parte onde você soltou; o Upfly vê em qual
+// coluna ele caiu, fecha esse arquivo e abre a conversa do Claude ali.
+// ---------------------------------------------------------------------------
+const CHAT_SCHEME = 'upfly-chat';
+const CHAT_DRAG_MIME = 'application/vnd.code.tree.upfly.chats';
+
+function chatUri(s) {
+  const safe = s.title.replace(/[\\/:*?"<>|#%]+/g, ' ').trim() || 'Conversa';
+  return vscode.Uri.from({ scheme: CHAT_SCHEME, path: `/${s.id}/${safe}` });
+}
+
+class ChatFileSystem {
+  constructor() { this._ev = new vscode.EventEmitter(); this.onDidChangeFile = this._ev.event; }
+  watch() { return new vscode.Disposable(() => {}); }
+  stat() { return { type: vscode.FileType.File, ctime: 0, mtime: 0, size: 0, permissions: vscode.FilePermission.Readonly }; }
+  readDirectory() { return []; }
+  readFile() { return new Uint8Array(); }
+  createDirectory() { throw vscode.FileSystemError.NoPermissions(); }
+  writeFile() { throw vscode.FileSystemError.NoPermissions(); }
+  delete() { throw vscode.FileSystemError.NoPermissions(); }
+  rename() { throw vscode.FileSystemError.NoPermissions(); }
+}
+
+// Abre a conversa numa aba do Claude na coluna pedida. Se ela já estava
+// aberta em outra parte, leva essa aba para lá.
+async function openChatIn(id, viewColumn) {
+  try {
+    await vscode.commands.executeCommand('claude-vscode.editor.open',
+      id, undefined, viewColumn, undefined, undefined, { programmatic: 'pin-to-panel' });
+  } catch (_) {
+    await openSession(id); // versão antiga do Claude
+    return;
+  }
+  await sleep(300);
+  const g = vscode.window.tabGroups.activeTabGroup;
+  const t = g.activeTab;
+  const isClaude = t && t.input instanceof vscode.TabInputWebview && /claude/i.test(t.input.viewType);
+  if (isClaude && viewColumn && g.viewColumn !== viewColumn) {
+    try { await vscode.commands.executeCommand('moveActiveEditor', { to: 'position', by: 'group', value: viewColumn }); } catch (_) {}
+  }
+}
+
+async function onChatTabsOpened(e) {
+  for (const tab of e.opened) {
+    const uri = tab.input && tab.input.uri;
+    if (!uri || uri.scheme !== CHAT_SCHEME) continue;
+    const id = uri.path.split('/')[1];
+    const col = tab.group.viewColumn;
+    try { await vscode.window.tabGroups.close(tab, true); } catch (_) {}
+    if (SESSION_ID.test(id)) await openChatIn(id, col);
+  }
+}
+
+class ChatsProvider {
+  constructor() {
+    this._ev = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this._ev.event;
+    this.dragMimeTypes = ['text/uri-list'];
+    this.dropMimeTypes = [];
+    this._timer = undefined;
+  }
+  refresh() { this._ev.fire(); }
+  // As conversas mudam a cada mensagem: atualiza no máximo a cada 3 segundos.
+  refreshSoon() { if (!this._timer) this._timer = setTimeout(() => { this._timer = undefined; this.refresh(); }, 3000); }
+  getTreeItem(i) { return i; }
+  getChildren() {
+    if (!hasFolder() || vscode.workspace.workspaceFolders[0].uri.scheme !== 'file') return [];
+    return listSessions(vscode.workspace.workspaceFolders[0].uri.fsPath, claudeConfigDir(), 50).map((s) => {
+      const t = new vscode.TreeItem(s.title);
+      t.id = s.id;
+      t.description = whenAgo(s.mtimeMs);
+      t.tooltip = `${s.title}\n\nArraste para uma parte da tela para abrir ali.\nClique para abrir na parte em que você está.`;
+      t.iconPath = new vscode.ThemeIcon('comment-discussion');
+      t.resourceUri = chatUri(s);
+      t.command = { command: 'upfly.openChatHere', title: 'Abrir', arguments: [s.id] };
+      t.contextValue = 'upflyChat';
+      return t;
+    });
+  }
+  handleDrag(items, dataTransfer) {
+    dataTransfer.set('text/uri-list', new vscode.DataTransferItem(items.map((i) => i.resourceUri.toString()).join('\r\n')));
+  }
+}
+let chats;
+
+function watchChats(context) {
+  if (!hasFolder() || vscode.workspace.workspaceFolders[0].uri.scheme !== 'file') return;
+  const base = vscode.Uri.file(path.join(claudeConfigDir(), 'projects'));
+  const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(base, '**/*.jsonl'));
+  w.onDidCreate(() => chats.refreshSoon());
+  w.onDidChange(() => chats.refreshSoon());
+  w.onDidDelete(() => chats.refreshSoon());
+  context.subscriptions.push(w);
 }
 
 async function openSideBySide() {
@@ -791,6 +894,17 @@ async function activate(context) {
   reg('upfly.findFile', () => vscode.commands.executeCommand('workbench.action.quickOpen'));
   reg('upfly.openClaude', openClaude);
   reg('upfly.sideBySide', openSideBySide);
+  reg('upfly.openChatHere', (id) => openChatIn(id, vscode.window.tabGroups.activeTabGroup.viewColumn));
+  reg('upfly.refreshChats', () => chats.refresh());
+  chats = new ChatsProvider();
+  context.subscriptions.push(
+    vscode.workspace.registerFileSystemProvider(CHAT_SCHEME, new ChatFileSystem(), { isReadonly: true }),
+    vscode.window.createTreeView('upfly.chats', { treeDataProvider: chats, dragAndDropController: chats, canSelectMany: true }),
+    // A mesma lista também no painel do Upfly (se o Claude esconder o painel de sessões dele).
+    vscode.window.createTreeView('upfly.chatsUpfly', { treeDataProvider: chats, dragAndDropController: chats, canSelectMany: true }),
+    vscode.window.tabGroups.onDidChangeTabs((e) => { onChatTabsOpened(e).catch(() => {}); }),
+  );
+  watchChats(context);
   reg('upfly.setupClaude', () => ensureClaude({ interactive: true }));
   reg('upfly.newTerminal', () => { const t = vscode.window.createTerminal({ name: 'Terminal' }); t.show(); });
   reg('upfly.shortcuts', showShortcuts);

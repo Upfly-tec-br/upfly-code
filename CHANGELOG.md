@@ -1,5 +1,12 @@
 # Novidades do Upfly Code
 
+## 2.3.0
+
+- **Arraste a conversa para onde quiser:** nova lista **Arraste para abrir**,
+  logo abaixo das sessões do Claude (e também no painel do Upfly). Divida a tela
+  como preferir e arraste cada conversa para a parte em que ela deve ficar;
+  soltar na borda cria uma divisão nova. Um clique abre na parte em que você está.
+
 ## 2.2.1
 
 - **Lado a lado:** cada conversa agora abre na sua própria parte da tela (antes
